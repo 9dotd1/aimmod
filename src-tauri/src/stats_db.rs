@@ -1419,6 +1419,18 @@ fn query_replay_metrics(
     Ok(metrics)
 }
 
+pub fn has_replay_frames(app: &AppHandle, session_id: &str) -> Result<bool> {
+    let conn = connect(app)?;
+    Ok(conn
+        .query_row(
+            "SELECT 1 FROM session_replay_frames WHERE session_id = ?1 LIMIT 1",
+            params![session_id],
+            |_| Ok(()),
+        )
+        .optional()?
+        .is_some())
+}
+
 fn query_replay_frames(
     conn: &Connection,
     session_id: &str,

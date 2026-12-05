@@ -1408,6 +1408,12 @@ async fn upload_replay_media_for_session(
     if !should_upload_replay_media(app, &settings, result, session_id)? {
         return Ok(());
     }
+    if !crate::replay_store::replay_has_video_media(app, session_id) {
+        // Mouse-path-only replay: nothing to encode. Its path is uploaded
+        // separately by `try_upload_mouse_path_for_session`.
+        log::info!("hub_sync: replay {session_id} has no video; skipping media upload");
+        return Ok(());
+    }
 
     let temp_video = crate::replay_store::encode_replay_video_to_temp(
         app,

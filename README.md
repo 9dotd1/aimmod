@@ -137,7 +137,6 @@ It runs as a Windows desktop app and syncs its runtime into KovaaK's while the a
 
 ### Integration
 
-- Discord Rich Presence
 - UE4SS-based runtime bridge into KovaaK's
 - Automatic stats import from KovaaK's run results
 

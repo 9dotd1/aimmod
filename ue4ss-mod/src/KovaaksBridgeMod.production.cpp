@@ -45,9 +45,37 @@
 
 namespace {
 
+// Recently confirmed readable regions, per thread. One update pass checks the
+// same few objects, functions and param buffers dozens of times, and each
+// check was a VirtualQuery syscall. Entries expire quickly, so a region freed
+// after it was checked is only trusted for a few milliseconds.
+struct ReadableRegionCacheEntry {
+    uintptr_t start{0};
+    uintptr_t end{0};
+    uint64_t checked_ms{0};
+};
+constexpr size_t k_readable_region_cache_size = 32;
+constexpr uint64_t k_readable_region_cache_ttl_ms = 50;
+thread_local std::array<ReadableRegionCacheEntry, k_readable_region_cache_size> t_readable_region_cache{};
+thread_local size_t t_readable_region_cache_next = 0;
+
 bool is_likely_readable_region(const void* ptr, size_t bytes) {
     if (!ptr || bytes == 0) {
         return false;
+    }
+    const auto query_start = reinterpret_cast<uintptr_t>(ptr);
+    const auto query_end = query_start + bytes;
+    if (query_end < query_start) {
+        return false;
+    }
+    const uint64_t now_ms = GetTickCount64();
+    for (const auto& entry : t_readable_region_cache) {
+        if (entry.end != 0
+            && query_start >= entry.start
+            && query_end <= entry.end
+            && now_ms - entry.checked_ms <= k_readable_region_cache_ttl_ms) {
+            return true;
+        }
     }
     MEMORY_BASIC_INFORMATION mbi{};
     const auto q = VirtualQuery(ptr, &mbi, sizeof(mbi));
@@ -68,11 +96,14 @@ bool is_likely_readable_region(const void* ptr, size_t bytes) {
     if (!readable) {
         return false;
     }
-    const auto start = reinterpret_cast<uintptr_t>(ptr);
-    const auto end = start + bytes;
     const auto region_start = reinterpret_cast<uintptr_t>(mbi.BaseAddress);
     const auto region_end = region_start + mbi.RegionSize;
-    return start >= region_start && end <= region_end;
+    auto& slot = t_readable_region_cache[t_readable_region_cache_next];
+    t_readable_region_cache_next = (t_readable_region_cache_next + 1) % k_readable_region_cache_size;
+    slot.start = region_start;
+    slot.end = region_end;
+    slot.checked_ms = now_ms;
+    return query_start >= region_start && query_end <= region_end;
 }
 
 bool is_likely_valid_object_ptr(const void* ptr) {
@@ -560,13 +591,24 @@ bool is_rejected_runtime_function_name(const RC::StringType& full_name) {
     return false;
 }
 
-void collect_objects_by_class(RC::Unreal::UClass* target_class, std::vector<RC::Unreal::UObject*>& out) {
+// FindAllOf walks every live UObject. Callers have usually searched the
+// class's own name already, so skip the walk when it would repeat one.
+void collect_objects_by_class(
+    RC::Unreal::UClass* target_class,
+    std::vector<RC::Unreal::UObject*>& out,
+    std::initializer_list<const RC::CharType*> already_searched = {}
+) {
     if (!target_class || !is_likely_valid_object_ptr(target_class)) {
         return;
     }
     const auto class_name = target_class->GetName();
     if (class_name.empty()) {
         return;
+    }
+    for (const auto* searched : already_searched) {
+        if (searched && class_name == searched) {
+            return;
+        }
     }
     RC::Unreal::UObjectGlobals::FindAllOf(class_name, out);
 }
@@ -836,6 +878,39 @@ private:
         update_cost_max_us_ = 0;
         update_cost_calls_ = 0;
     }
+
+    // Retry delay for a resolver whose last scan found nothing.
+    static constexpr uint64_t k_resolver_missing_retry_ms = 500;
+    // Last update pass whose score, seconds or tick read succeeded. Values that
+    // stop changing are normal (idle in a scenario, paused, results screen);
+    // only failing reads mean the cached receivers need a rescan.
+    uint64_t last_critical_read_ok_ms_{0};
+
+    bool critical_reads_failing(uint64_t now, uint64_t threshold_ms) const {
+        return last_critical_read_ok_ms_ == 0
+            || safe_elapsed_ms(now, last_critical_read_ok_ms_) > threshold_ms;
+    }
+
+    // Non-critical receiver metrics are pulled at a lower rate and reused in
+    // between, which removes most ProcessEvent calls from a pass.
+    struct SecondaryReceiverMetrics {
+        float accuracy{-1.0f};
+        float score_per_minute{-1.0f};
+        float challenge_average_fps{-1.0f};
+        float damage_done{-1.0f};
+        float damage_possible{-1.0f};
+        float kills_per_second{-1.0f};
+        float damage_efficiency{-1.0f};
+        RC::Unreal::UObject* receiver{nullptr};
+    };
+    SecondaryReceiverMetrics secondary_metrics_{};
+    uint64_t next_secondary_pull_ms_{0};
+
+    // Scenario-manager flags that rarely change, pulled at the same lower rate.
+    int32_t cached_is_in_trainer_{-1};
+    int32_t cached_is_in_scenario_editor_{-1};
+    int32_t cached_is_currently_in_benchmark_{-1};
+    uint64_t next_slow_flag_pull_ms_{0};
 
     // Section timings inside on_update_impl (QPC ticks), reported with [perf].
     static constexpr size_t k_perf_sections = 10;
@@ -2335,11 +2410,15 @@ private:
             lifecycle_active_
             || last_is_in_challenge_ == 1
             || last_is_in_scenario_ == 1;
+        // Dropping the cached receivers forces full UObject rescans, so do it
+        // only when reads are failing, not merely because values stopped
+        // changing (idle, paused, results screen).
         if (expected_live_stream
             && last_runtime_progress_ms_ > 0
             && safe_elapsed_ms(now, last_runtime_progress_ms_) > 350
+            && critical_reads_failing(now, 350)
             && now >= next_live_stream_refresh_ms_) {
-            next_live_stream_refresh_ms_ = now + 250;
+            next_live_stream_refresh_ms_ = now + 1000;
             live_metric_receiver_hint_ = nullptr;
             live_metric_receiver_hint_ms_ = 0;
             state_receiver_instance_ = nullptr;
@@ -2449,7 +2528,21 @@ private:
                 has_critical_score_read = true;
                 current_score_total = fv;
             }
-            if (try_read_float(active_receiver, {
+            // Secondary metrics: refreshed every 100 ms in a challenge and
+            // every 250 ms otherwise, reused from the last read in between.
+            const bool refresh_secondary =
+                now >= next_secondary_pull_ms_
+                || secondary_metrics_.receiver != active_receiver;
+            if (!refresh_secondary) {
+                current_accuracy = secondary_metrics_.accuracy;
+                current_score_per_minute = secondary_metrics_.score_per_minute;
+                current_challenge_average_fps = secondary_metrics_.challenge_average_fps;
+                current_damage_done = secondary_metrics_.damage_done;
+                current_damage_possible = secondary_metrics_.damage_possible;
+                current_kills_per_second = secondary_metrics_.kills_per_second;
+                current_damage_efficiency = secondary_metrics_.damage_efficiency;
+            }
+            if (refresh_secondary && try_read_float(active_receiver, {
                     targets_.get_accuracy_value_else,
                     targets_.get_accuracy_value_or,
                     targets_.receive_accuracy_value_else,
@@ -2459,7 +2552,7 @@ private:
                 }, fv)) {
                 current_accuracy = normalize_accuracy_pct(fv, current_shots_hit, current_shots_fired);
             }
-            if (try_read_float(active_receiver, {
+            if (refresh_secondary && try_read_float(active_receiver, {
                     targets_.get_score_per_minute_value_else,
                     targets_.get_score_per_minute_value_or,
                     targets_.receive_score_per_minute_value_else,
@@ -2468,7 +2561,7 @@ private:
                 }, fv)) {
                 current_score_per_minute = fv;
             }
-            if (try_read_float(active_receiver, {
+            if (refresh_secondary && try_read_float(active_receiver, {
                     targets_.get_challenge_average_fps_value_else,
                     targets_.get_challenge_average_fps_value_or,
                     targets_.receive_challenge_average_fps_value_else,
@@ -2489,7 +2582,7 @@ private:
                 has_critical_tick_read = true;
                 current_challenge_tick_count = iv;
             }
-            if (try_read_float(active_receiver, {
+            if (refresh_secondary && try_read_float(active_receiver, {
                     targets_.get_damage_done_value_else,
                     targets_.get_damage_done_value_or,
                     targets_.receive_damage_done_value_else,
@@ -2497,7 +2590,7 @@ private:
                 }, fv)) {
                 current_damage_done = fv;
             }
-            if (try_read_float(active_receiver, {
+            if (refresh_secondary && try_read_float(active_receiver, {
                     targets_.get_damage_possible_value_else,
                     targets_.get_damage_possible_value_or,
                     targets_.receive_damage_possible_value_else,
@@ -2505,7 +2598,7 @@ private:
                 }, fv)) {
                 current_damage_possible = fv;
             }
-            if (try_read_float(active_receiver, {
+            if (refresh_secondary && try_read_float(active_receiver, {
                     targets_.get_kills_per_second_value_else,
                     targets_.get_kills_per_second_value_or,
                     targets_.receive_kills_per_second_value_else,
@@ -2514,13 +2607,24 @@ private:
                 }, fv)) {
                 current_kills_per_second = fv;
             }
-            if (try_read_float(active_receiver, {
+            if (refresh_secondary && try_read_float(active_receiver, {
                     targets_.get_damage_efficiency_value_else,
                     targets_.get_damage_efficiency_value_or,
                     targets_.receive_damage_efficiency_value_else,
                     targets_.receive_damage_efficiency
                 }, fv)) {
                 current_damage_efficiency = fv;
+            }
+            if (refresh_secondary) {
+                next_secondary_pull_ms_ = now + (challenge_hot ? 100 : 250);
+                secondary_metrics_.receiver = active_receiver;
+                secondary_metrics_.accuracy = current_accuracy;
+                secondary_metrics_.score_per_minute = current_score_per_minute;
+                secondary_metrics_.challenge_average_fps = current_challenge_average_fps;
+                secondary_metrics_.damage_done = current_damage_done;
+                secondary_metrics_.damage_possible = current_damage_possible;
+                secondary_metrics_.kills_per_second = current_kills_per_second;
+                secondary_metrics_.damage_efficiency = current_damage_efficiency;
             }
             if (try_read_float(active_receiver, {
                     targets_.get_seconds_value_else,
@@ -2535,6 +2639,9 @@ private:
             }
         };
         pull_receiver_metrics(receiver);
+        if (has_critical_score_read || has_critical_seconds_read || has_critical_tick_read) {
+            last_critical_read_ok_ms_ = now;
+        }
         perf_lap(2);
 
         auto pull_bool_state = [&](RC::Unreal::UObject* source,
@@ -2561,14 +2668,26 @@ private:
             current_value = bool_value ? 1 : 0;
         };
 
+        // Trainer, editor and benchmark flags change only on menu navigation,
+        // so they follow the secondary pull rate; challenge and scenario flags
+        // stay on every pass because lifecycle edges depend on them.
+        const bool refresh_slow_flags = now >= next_slow_flag_pull_ms_;
+        if (refresh_slow_flags) {
+            next_slow_flag_pull_ms_ = now + 250;
+        }
         meta = resolve_meta_game_instance(now);
-        pull_bool_state(
-            meta,
-            "pull_is_in_trainer",
-            current_is_in_trainer,
-            last_is_in_trainer_,
-            {targets_.meta_get_in_trainer}
-        );
+        if (refresh_slow_flags) {
+            pull_bool_state(
+                meta,
+                "pull_is_in_trainer",
+                current_is_in_trainer,
+                last_is_in_trainer_,
+                {targets_.meta_get_in_trainer}
+            );
+            cached_is_in_trainer_ = current_is_in_trainer;
+        } else {
+            current_is_in_trainer = cached_is_in_trainer_;
+        }
 
         scenario_manager = resolve_scenario_manager_instance(now);
         if (scenario_manager) {
@@ -2586,20 +2705,27 @@ private:
                 last_is_in_scenario_,
                 {targets_.scenario_is_in_scenario}
             );
-            pull_bool_state(
-                scenario_manager,
-                "pull_is_in_scenario_editor",
-                current_is_in_scenario_editor,
-                last_is_in_scenario_editor_,
-                {targets_.scenario_is_in_scenario_editor}
-            );
-            pull_bool_state(
-                scenario_manager,
-                "pull_is_currently_in_benchmark",
-                current_is_currently_in_benchmark,
-                last_is_currently_in_benchmark_,
-                {targets_.scenario_is_currently_in_benchmark}
-            );
+            if (refresh_slow_flags) {
+                pull_bool_state(
+                    scenario_manager,
+                    "pull_is_in_scenario_editor",
+                    current_is_in_scenario_editor,
+                    last_is_in_scenario_editor_,
+                    {targets_.scenario_is_in_scenario_editor}
+                );
+                pull_bool_state(
+                    scenario_manager,
+                    "pull_is_currently_in_benchmark",
+                    current_is_currently_in_benchmark,
+                    last_is_currently_in_benchmark_,
+                    {targets_.scenario_is_currently_in_benchmark}
+                );
+                cached_is_in_scenario_editor_ = current_is_in_scenario_editor;
+                cached_is_currently_in_benchmark_ = current_is_currently_in_benchmark;
+            } else {
+                current_is_in_scenario_editor = cached_is_in_scenario_editor_;
+                current_is_currently_in_benchmark = cached_is_currently_in_benchmark_;
+            }
             if (try_read_float(scenario_manager, {targets_.scenario_get_challenge_time_remaining}, fv)) {
                 current_time_remaining = fv;
             }
@@ -3233,7 +3359,9 @@ private:
                 && now >= next_stream_stall_recover_allowed_ms_) {
                 next_stream_stall_recover_allowed_ms_ = now + 900;
                 fault_state_guard_until_ms_ = now + 2000;
-                reset_runtime_resolvers();
+                if (critical_reads_failing(now, k_stream_stall_ms)) {
+                    reset_runtime_resolvers();
+                }
                 if (bridge_connected) {
                     (void)emit_requested_state_snapshot_safe(now, "stream_stall_recover");
                 }
@@ -3833,6 +3961,8 @@ private:
         next_scenario_paused_read_ms_ = 0;
         next_scenario_resolve_ms_ = 0;
         next_targets_resolve_ms_ = 0;
+        next_secondary_pull_ms_ = 0;
+        next_slow_flag_pull_ms_ = 0;
     }
 
     static void emit_simple_event(const char* ev) {
@@ -3871,6 +4001,8 @@ private:
         next_scenario_state_resolve_ms_ = 0;
         next_scenario_paused_read_ms_ = 0;
         next_scenario_resolve_ms_ = 0;
+        next_secondary_pull_ms_ = 0;
+        next_slow_flag_pull_ms_ = 0;
         cached_scenario_is_paused_ = 0;
         last_scenario_is_paused_ = 0;
         s_last_pull_scenario_is_paused = 0;
@@ -4633,10 +4765,17 @@ private:
     }
 
     RC::Unreal::UObject* resolve_meta_game_instance(uint64_t now) {
-        if (meta_game_instance_ && is_likely_valid_object_ptr(meta_game_instance_) && now < next_meta_resolve_ms_) {
-            return meta_game_instance_;
+        // Each rescan is several full UObject walks. A missing instance waits
+        // for the short retry instead of rescanning on every update pass.
+        if (now < next_meta_resolve_ms_) {
+            if (meta_game_instance_ && is_likely_valid_object_ptr(meta_game_instance_)) {
+                return meta_game_instance_;
+            }
+            if (!meta_game_instance_) {
+                return nullptr;
+            }
         }
-        next_meta_resolve_ms_ = now + 2000;
+        next_meta_resolve_ms_ = now + k_resolver_missing_retry_ms;
 
         std::vector<RC::Unreal::UObject*> found{};
         RC::Unreal::UObjectGlobals::FindAllOf(STR("TheMetaGameInstance_C"), found);
@@ -4652,7 +4791,7 @@ private:
         );
         if (cls && is_likely_valid_object_ptr(cls)) {
             std::vector<RC::Unreal::UObject*> by_class{};
-            collect_objects_by_class(cls, by_class);
+            collect_objects_by_class(cls, by_class, {STR("TheMetaGameInstance_C"), STR("GTheMetaGameInstance")});
             append_unique_objects(found, by_class);
         }
 
@@ -4676,13 +4815,19 @@ private:
         }
         if (best && is_likely_valid_object_ptr(best)) {
             meta_game_instance_ = best;
+            next_meta_resolve_ms_ = now + 10000;
         }
         return meta_game_instance_;
     }
 
     RC::Unreal::UObject* resolve_state_receiver_instance(uint64_t now) {
-        if (state_receiver_instance_ && is_likely_valid_object_ptr(state_receiver_instance_) && now < next_receiver_resolve_ms_) {
-            return state_receiver_instance_;
+        if (now < next_receiver_resolve_ms_) {
+            if (state_receiver_instance_ && is_likely_valid_object_ptr(state_receiver_instance_)) {
+                return state_receiver_instance_;
+            }
+            if (!state_receiver_instance_ && !live_metric_receiver_hint_) {
+                return nullptr;
+            }
         }
 
         const bool prefer_live_activity =
@@ -4750,14 +4895,15 @@ private:
         const bool live_progress_stale =
             prefer_live_activity
             && (last_runtime_progress_ms_ == 0
-                || safe_elapsed_ms(now, last_runtime_progress_ms_) > 250);
+                || safe_elapsed_ms(now, last_runtime_progress_ms_) > 250)
+            && critical_reads_failing(now, 250);
         // FindAllOf walks every UObject, so rescan quickly only right after a
         // start transition. A flowing receiver rarely changes; a stalled one
         // gets a faster retry, and live hooks hand us the receiver directly.
         const uint64_t receiver_resolve_interval_ms =
             prefer_live_activity
-                ? (fast_start_window ? 35ULL : (live_progress_stale ? 250ULL : 500ULL))
-                : 1000ULL;
+                ? (fast_start_window ? 35ULL : (live_progress_stale ? 250ULL : 2000ULL))
+                : 2000ULL;
         next_receiver_resolve_ms_ = now + receiver_resolve_interval_ms;
 
         auto* meta = resolve_meta_game_instance(now);
@@ -4780,7 +4926,7 @@ private:
         );
         if (cls && is_likely_valid_object_ptr(cls)) {
             std::vector<RC::Unreal::UObject*> by_class{};
-            collect_objects_by_class(cls, by_class);
+            collect_objects_by_class(cls, by_class, {STR("PerformanceIndicatorsStateReceiver"), STR("PerformanceIndicatorsStateReceiver_C")});
             append_unique_objects(found, by_class);
         }
 
@@ -4891,10 +5037,15 @@ private:
     }
 
     RC::Unreal::UObject* resolve_scenario_state_receiver_instance(uint64_t now) {
-        if (scenario_state_receiver_instance_ && is_likely_valid_object_ptr(scenario_state_receiver_instance_) && now < next_scenario_state_resolve_ms_) {
-            return scenario_state_receiver_instance_;
+        if (now < next_scenario_state_resolve_ms_) {
+            if (scenario_state_receiver_instance_ && is_likely_valid_object_ptr(scenario_state_receiver_instance_)) {
+                return scenario_state_receiver_instance_;
+            }
+            if (!scenario_state_receiver_instance_) {
+                return nullptr;
+            }
         }
-        next_scenario_state_resolve_ms_ = now + 2000;
+        next_scenario_state_resolve_ms_ = now + k_resolver_missing_retry_ms;
 
         auto* meta = resolve_meta_game_instance(now);
         RC::StringType meta_path{};
@@ -4916,7 +5067,7 @@ private:
         );
         if (cls && is_likely_valid_object_ptr(cls)) {
             std::vector<RC::Unreal::UObject*> by_class{};
-            collect_objects_by_class(cls, by_class);
+            collect_objects_by_class(cls, by_class, {STR("ScenarioStateReceiver"), STR("ScenarioStateReceiver_C")});
             append_unique_objects(all, by_class);
         }
 
@@ -4963,15 +5114,21 @@ private:
         }
         if (chosen && is_likely_valid_object_ptr(chosen)) {
             scenario_state_receiver_instance_ = chosen;
+            next_scenario_state_resolve_ms_ = now + 5000;
         }
         return scenario_state_receiver_instance_;
     }
 
     RC::Unreal::UObject* resolve_scenario_manager_instance(uint64_t now) {
-        if (scenario_manager_instance_ && is_likely_valid_object_ptr(scenario_manager_instance_) && now < next_scenario_resolve_ms_) {
-            return scenario_manager_instance_;
+        if (now < next_scenario_resolve_ms_) {
+            if (scenario_manager_instance_ && is_likely_valid_object_ptr(scenario_manager_instance_)) {
+                return scenario_manager_instance_;
+            }
+            if (!scenario_manager_instance_) {
+                return nullptr;
+            }
         }
-        next_scenario_resolve_ms_ = now + 1000;
+        next_scenario_resolve_ms_ = now + k_resolver_missing_retry_ms;
 
         auto* meta = resolve_meta_game_instance(now);
         RC::StringType meta_path{};
@@ -4992,7 +5149,7 @@ private:
         );
         if (cls && is_likely_valid_object_ptr(cls)) {
             std::vector<RC::Unreal::UObject*> by_class{};
-            collect_objects_by_class(cls, by_class);
+            collect_objects_by_class(cls, by_class, {STR("ScenarioManager"), STR("ScenarioManager_C")});
             append_unique_objects(all, by_class);
         }
 
@@ -5030,6 +5187,7 @@ private:
         auto* chosen = best_meta_scoped ? best_meta_scoped : best;
         if (chosen && is_likely_valid_object_ptr(chosen)) {
             scenario_manager_instance_ = chosen;
+            next_scenario_resolve_ms_ = now + 3000;
         }
         return scenario_manager_instance_;
     }

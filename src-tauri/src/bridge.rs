@@ -2842,26 +2842,8 @@ mod imp {
             stats.scenario_is_paused == Some(true) || stats.game_state_code == 5,
         );
 
-        let scenario_type = if stats.scenario_type == "Unknown" {
-            None
-        } else {
-            Some(stats.scenario_type.clone())
-        };
-        crate::mouse_hook::set_active_scenario_type(scenario_type.as_deref());
-
-        crate::discord_rpc::update_presence_from_bridge(crate::discord_rpc::BridgePresenceState {
-            game_state_code: stats.game_state_code,
-            game_state: stats.game_state.clone(),
-            scenario_name: stats.scenario_name.clone(),
-            scenario_type,
-            scenario_subtype: stats.scenario_subtype.clone(),
-            score_per_minute: stats.spm,
-            accuracy_pct: stats.accuracy_pct,
-            kills: stats.kills,
-            elapsed_secs: stats.challenge_seconds_total.or(stats.session_time_secs),
-            time_remaining_secs: stats.time_remaining,
-            queue_time_remaining_secs: stats.queue_time_remaining,
-        });
+        let scenario_type = (stats.scenario_type != "Unknown").then_some(stats.scenario_type.as_str());
+        crate::mouse_hook::set_active_scenario_type(scenario_type);
     }
 
     fn map_stats_panel_snapshot(

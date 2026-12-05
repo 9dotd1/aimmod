@@ -381,7 +381,6 @@ mod app_version;
 mod benchmark_overlay;
 mod bridge;
 mod coaching;
-mod discord_rpc;
 mod file_watcher;
 #[cfg(target_os = "windows")]
 mod fthr_install;
@@ -2801,20 +2800,6 @@ pub fn run() {
                 "AimMod starting up — log file: {}",
                 logger::log_file_path().display()
             );
-            discord_rpc::start();
-            discord_rpc::update_presence_from_bridge(discord_rpc::BridgePresenceState {
-                game_state_code: 0,
-                game_state: "AimMod Running".to_string(),
-                scenario_name: None,
-                scenario_type: None,
-                scenario_subtype: None,
-                score_per_minute: None,
-                accuracy_pct: None,
-                kills: None,
-                elapsed_secs: None,
-                time_remaining_secs: None,
-                queue_time_remaining_secs: None,
-            });
 
             session_store::initialize(app.handle());
             {

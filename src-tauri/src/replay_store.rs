@@ -216,24 +216,6 @@ fn write_missing_video_marker(app: &AppHandle, session_id: &str) -> bool {
     }
 }
 
-/// True when this replay was recorded as a video (its sidecar or MP4 exists),
-/// or when the videos directory can't be checked. Such replays must not be
-/// purged when their video fails to load: the failure may be temporary, and
-/// the mouse path is still worth keeping.
-fn replay_has_video_record(app: &AppHandle, session_id: &str) -> bool {
-    let Ok(data_dir) = app.path().app_data_dir() else {
-        return true;
-    };
-    let dir = data_dir.join("replays").join("videos");
-    let stem = video_file_stem(session_id);
-    ["json", "mp4"].iter().any(|ext| {
-        match fs::symlink_metadata(dir.join(format!("{stem}.{ext}"))) {
-            Ok(_) => true,
-            Err(error) => error.kind() != std::io::ErrorKind::NotFound,
-        }
-    })
-}
-
 fn delete_replay_video(app: &AppHandle, session_id: &str) {
     let Some(dir) = replay_videos_dir(app) else {
         return;
@@ -312,11 +294,7 @@ fn backfill_sqlite_replay(app: &AppHandle, session_id: &str, replay: &ReplayData
     true
 }
 
-fn import_legacy_replay_with_video_requirement(
-    app: &AppHandle,
-    session_id: &str,
-    require_video_frames: bool,
-) -> Option<ReplayData> {
+fn import_legacy_replay(app: &AppHandle, session_id: &str) -> Option<ReplayData> {
     let dir = replay_dir(app)?;
     let path = dir.join(format!("{}.json", session_id));
     let json = std::fs::read_to_string(&path).ok()?;
@@ -328,17 +306,8 @@ fn import_legacy_replay_with_video_requirement(
         }
     };
 
-    if require_video_frames && replay.frames.is_empty() {
-        purge_invalid_replay_without_video_frames(app, session_id, "legacy replay", Some(&path));
-        return None;
-    }
-
     let _ = backfill_sqlite_replay(app, session_id, &replay);
     Some(replay)
-}
-
-fn import_legacy_replay(app: &AppHandle, session_id: &str) -> Option<ReplayData> {
-    import_legacy_replay_with_video_requirement(app, session_id, true)
 }
 
 fn repair_run_capture_if_needed(app: &AppHandle, session_id: &str, replay: &ReplayData) {
@@ -367,7 +336,7 @@ fn repair_tick_stream_if_needed(app: &AppHandle, session_id: &str, replay: &mut 
     let legacy = crate::stats_db::get_legacy_replay_blob(app, session_id)
         .ok()
         .flatten()
-        .or_else(|| import_legacy_replay_with_video_requirement(app, session_id, false));
+        .or_else(|| import_legacy_replay(app, session_id));
     let Some(legacy) = legacy else {
         return;
     };
@@ -844,8 +813,10 @@ fn encode_replay_video_to_path(
 ) -> Result<(), String> {
     use base64::Engine;
 
-    let replay =
-        load_replay(app, session_id).ok_or_else(|| format!("replay not found: {session_id}"))?;
+    // Exporting must never purge: a replay without video still holds a mouse
+    // path that the hub and the replay viewer use.
+    let replay = load_replay_allowing_missing_video(app, session_id)
+        .ok_or_else(|| format!("replay not found: {session_id}"))?;
     if let Some(video) = replay.video.as_ref() {
         return encode_video_segments_to_path(app, session_id, video, encode_quality, output_path);
     }
@@ -1152,16 +1123,16 @@ pub fn save_replay(
         data.video = store_replay_video(app, session_id, video);
     }
     if !data.has_media() {
-        let keep_without_video = video_expected
-            && !data.positions.is_empty()
-            && write_missing_video_marker(app, session_id);
-        if !keep_without_video {
-            purge_invalid_replay_without_video_frames(app, session_id, "replay save", None);
+        if data.positions.is_empty() {
+            log::info!("replay_store: {session_id} has no video or mouse path; nothing to save");
             return false;
         }
-        log::warn!(
-            "replay_store: video for {session_id} was not saved; keeping its mouse path only"
-        );
+        if video_expected {
+            write_missing_video_marker(app, session_id);
+            log::warn!(
+                "replay_store: video for {session_id} was not saved; keeping its mouse path only"
+            );
+        }
     }
 
     // Downsample positions: keep every DOWNSAMPLE_FACTOR-th point.
@@ -1202,41 +1173,27 @@ pub fn save_replay(
 /// Load a previously saved replay. Returns `None` if the file does not exist or
 /// cannot be parsed.
 pub fn load_replay(app: &AppHandle, session_id: &str) -> Option<ReplayData> {
+    // Loading never deletes: a replay without video still has a mouse path,
+    // tick stream and analysis worth keeping. Removal is left to retention and
+    // explicit deletes.
+    let replay = load_replay_allowing_missing_video(app, session_id)?;
+    if !replay.has_media() {
+        log::info!("replay_store: {session_id} has no video; loading its mouse path only");
+    }
+    Some(replay)
+}
+
+fn load_replay_allowing_missing_video(app: &AppHandle, session_id: &str) -> Option<ReplayData> {
     match crate::stats_db::get_replay_data(app, session_id) {
         Ok(Some(mut replay)) => {
             replay.video = load_replay_video(app, session_id);
-            if !replay.has_media() {
-                if !replay_has_video_record(app, session_id) {
-                    purge_invalid_replay_without_video_frames(
-                        app,
-                        session_id,
-                        "sqlite replay",
-                        None,
-                    );
-                    return None;
-                }
-                log::warn!(
-                    "replay_store: video for {session_id} is unavailable; loading its mouse path only"
-                );
-            }
             repair_replay_timing_if_needed(app, session_id, &mut replay);
             repair_tick_stream_if_needed(app, session_id, &mut replay);
             repair_run_capture_if_needed(app, session_id, &replay);
             Some(replay)
         }
         Ok(None) => match crate::stats_db::get_legacy_replay_blob(app, session_id) {
-            Ok(Some(replay)) => {
-                if replay.frames.is_empty() {
-                    purge_invalid_replay_without_video_frames(
-                        app,
-                        session_id,
-                        "legacy sqlite replay blob",
-                        None,
-                    );
-                    let _ = crate::stats_db::delete_legacy_replay_blob(app, session_id);
-                    return None;
-                }
-                let mut replay = replay;
+            Ok(Some(mut replay)) => {
                 repair_replay_timing_if_needed(app, session_id, &mut replay);
                 repair_tick_stream_if_needed(app, session_id, &mut replay);
                 let _ = backfill_sqlite_replay(app, session_id, &replay);
@@ -1263,75 +1220,10 @@ pub fn load_replay(app: &AppHandle, session_id: &str) -> Option<ReplayData> {
     }
 }
 
-fn load_replay_allowing_missing_video(app: &AppHandle, session_id: &str) -> Option<ReplayData> {
-    match crate::stats_db::get_replay_data(app, session_id) {
-        Ok(Some(mut replay)) => {
-            replay.video = load_replay_video(app, session_id);
-            repair_replay_timing_if_needed(app, session_id, &mut replay);
-            repair_tick_stream_if_needed(app, session_id, &mut replay);
-            repair_run_capture_if_needed(app, session_id, &replay);
-            Some(replay)
-        }
-        Ok(None) => match crate::stats_db::get_legacy_replay_blob(app, session_id) {
-            Ok(Some(mut replay)) => {
-                repair_replay_timing_if_needed(app, session_id, &mut replay);
-                repair_tick_stream_if_needed(app, session_id, &mut replay);
-                let _ = backfill_sqlite_replay(app, session_id, &replay);
-                let _ = crate::stats_db::delete_legacy_replay_blob(app, session_id);
-                repair_run_capture_if_needed(app, session_id, &replay);
-                Some(replay)
-            }
-            Ok(None) => import_legacy_replay_with_video_requirement(app, session_id, false),
-            Err(error) => {
-                log::warn!(
-                    "replay_store: could not load legacy sqlite replay blob for {}: {error}",
-                    session_id
-                );
-                import_legacy_replay_with_video_requirement(app, session_id, false)
-            }
-        },
-        Err(error) => {
-            log::warn!(
-                "replay_store: could not load sqlite replay payload for {}: {error}",
-                session_id
-            );
-            import_legacy_replay_with_video_requirement(app, session_id, false)
-        }
-    }
-}
-
-fn purge_invalid_replay_without_video_frames(
-    app: &AppHandle,
-    session_id: &str,
-    source: &str,
-    legacy_path: Option<&Path>,
-) {
-    log::warn!(
-        "replay_store: deleting {} for {} because it has no saved video frames",
-        source,
-        session_id
-    );
-    if let Err(error) = crate::stats_db::delete_replay_asset(app, session_id) {
-        log::warn!(
-            "replay_store: could not delete replay asset for {}: {}",
-            session_id,
-            error
-        );
-    }
-    delete_replay_video(app, session_id);
-    let _ = crate::stats_db::delete_legacy_replay_blob(app, session_id);
-    if let Some(path) = legacy_path {
-        if let Err(error) = std::fs::remove_file(path) {
-            if error.kind() != std::io::ErrorKind::NotFound {
-                log::warn!(
-                    "replay_store: could not remove legacy replay file for {} at {}: {}",
-                    session_id,
-                    path.display(),
-                    error
-                );
-            }
-        }
-    }
+/// True when the replay has video to export (an FTHR clip or saved frames).
+pub fn replay_has_video_media(app: &AppHandle, session_id: &str) -> bool {
+    load_replay_video(app, session_id).is_some()
+        || crate::stats_db::has_replay_frames(app, session_id).unwrap_or(false)
 }
 
 pub fn load_replay_payload(app: &AppHandle, session_id: &str) -> Option<ReplayPayloadData> {

@@ -9,6 +9,10 @@ use std::time::Duration;
 static CONNECTED: AtomicBool = AtomicBool::new(false);
 static LAST_ERROR: AtomicU32 = AtomicU32::new(0);
 static COMMAND_LAST_ERROR: AtomicU32 = AtomicU32::new(0);
+// Bumped on every connect. A command reader thread only touches shared state
+// while its generation is still the current one.
+static COMMAND_GENERATION: AtomicU32 = AtomicU32::new(0);
+const COMMAND_BUFFER_MAX_BYTES: usize = 1024 * 1024;
 
 const EVENT_QUEUE_MAX_LEN: usize = 4096;
 const EVENT_QUEUE_MAX_BYTES: usize = 4 * 1024 * 1024;
@@ -60,6 +64,7 @@ fn event_queue() -> &'static EventQueue {
 
 fn close_streams() {
     CONNECTED.store(false, Ordering::Release);
+    COMMAND_GENERATION.fetch_add(1, Ordering::AcqRel);
     if let Ok(mut guard) = event_stream().lock() {
         if let Some(ref s) = *guard {
             let _ = s.shutdown(std::net::Shutdown::Both);
@@ -244,9 +249,14 @@ pub fn connect_event() -> Result<(), String> {
     let cmd_clone = stream.try_clone().map_err(|e| {
         format!("TcpStream::try_clone failed: {e}")
     })?;
-    cmd_clone
-        .set_read_timeout(Some(Duration::from_millis(5)))
-        .ok();
+    // Commands are read by a background thread. Polling used to read the
+    // socket with a 5ms timeout on every mod update, stalling the update
+    // pass whenever no command was waiting (nearly always).
+    let reader = cmd_clone.try_clone().map_err(|e| {
+        format!("TcpStream::try_clone (reader) failed: {e}")
+    })?;
+    reader.set_read_timeout(None).ok();
+    let generation = COMMAND_GENERATION.fetch_add(1, Ordering::AcqRel).wrapping_add(1);
 
     {
         let Ok(mut guard) = cmd_stream().lock() else {
@@ -264,7 +274,58 @@ pub fn connect_event() -> Result<(), String> {
     CONNECTED.store(true, Ordering::Release);
     LAST_ERROR.store(0, Ordering::Release);
     COMMAND_LAST_ERROR.store(0, Ordering::Release);
+    spawn_command_reader(reader, generation);
     Ok(())
+}
+
+fn spawn_command_reader(mut reader: TcpStream, generation: u32) {
+    let spawned = thread::Builder::new()
+        .name("kovaaks-bridge-cmd-reader".into())
+        .spawn(move || {
+            let mut tmp = [0u8; 4096];
+            loop {
+                // Blocks until data arrives or the socket is shut down;
+                // close_streams() shuts it down, which ends this loop.
+                let result = reader.read(&mut tmp);
+                if COMMAND_GENERATION.load(Ordering::Acquire) != generation {
+                    return;
+                }
+                match result {
+                    Ok(0) => {
+                        close_streams();
+                        return;
+                    }
+                    Ok(n) => {
+                        let Ok(mut buf) = command_buffer().lock() else {
+                            return;
+                        };
+                        if COMMAND_GENERATION.load(Ordering::Acquire) != generation {
+                            return;
+                        }
+                        if buf.len().saturating_add(n) > COMMAND_BUFFER_MAX_BYTES {
+                            buf.clear();
+                        }
+                        buf.extend_from_slice(&tmp[..n]);
+                    }
+                    Err(ref e)
+                        if e.kind() == std::io::ErrorKind::WouldBlock
+                            || e.kind() == std::io::ErrorKind::TimedOut
+                            || e.kind() == std::io::ErrorKind::Interrupted =>
+                    {
+                        continue;
+                    }
+                    Err(e) => {
+                        COMMAND_LAST_ERROR
+                            .store(e.raw_os_error().unwrap_or(0) as u32, Ordering::Release);
+                        close_streams();
+                        return;
+                    }
+                }
+            }
+        });
+    if spawned.is_err() {
+        close_streams();
+    }
 }
 
 pub fn connect() -> Result<(), String> {
@@ -318,39 +379,12 @@ pub fn poll_command_line(out: &mut [u8]) -> i32 {
         return -1;
     }
 
-    let Ok(mut cmd_guard) = cmd_stream().lock() else {
-        return 0;
+    // The reader thread fills the buffer; polling never touches the socket.
+    let connected = match cmd_stream().lock() {
+        Ok(guard) => guard.is_some(),
+        Err(_) => false,
     };
-
-    if let Some(ref mut stream) = *cmd_guard {
-        let mut tmp = [0u8; 4096];
-        match stream.read(&mut tmp) {
-            Ok(0) => {
-                // EOF — peer closed connection
-                drop(cmd_guard);
-                close_streams();
-                return 0;
-            }
-            Ok(n) => {
-                if let Ok(mut buf) = command_buffer().lock() {
-                    buf.extend_from_slice(&tmp[..n]);
-                }
-            }
-            Err(ref e)
-                if e.kind() == std::io::ErrorKind::WouldBlock
-                    || e.kind() == std::io::ErrorKind::TimedOut =>
-            {
-                // No data available right now — normal non-blocking path
-            }
-            Err(e) => {
-                COMMAND_LAST_ERROR
-                    .store(e.raw_os_error().unwrap_or(0) as u32, Ordering::Release);
-                drop(cmd_guard);
-                close_streams();
-                return 0;
-            }
-        }
-    } else {
+    if !connected {
         return 0;
     }
 
